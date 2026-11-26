@@ -173,10 +173,46 @@ def _guard_pow(x, y, *mod):
 
 
 def _guard_mul(x, y):
+    if isinstance(x, int) and isinstance(y, int) and x.bit_length() + y.bit_length() > 20000:
+        raise ValueError("that number is too big for a bot")
     for seq, n in ((x, y), (y, x)):
         if isinstance(seq, (str, list, tuple, bytes)) and isinstance(n, int) and len(seq) * n > MAX_REPEAT:
             raise ValueError("that repetition makes something too big for a bot")
     return x * y
+
+
+MAX_SIZE = 1_000_000       # biggest string / list a single operation may build
+
+
+def _size(x):
+    return len(x) if isinstance(x, (str, list, tuple, bytes)) else 0
+
+
+def _guard_add(x, y):
+    if _size(x) + _size(y) > MAX_SIZE:
+        raise ValueError("that + makes something too big for a bot")
+    return x + y
+
+
+def _guard_mod(x, y):
+    if isinstance(x, (str, bytes)):
+        raise ValueError("%-formatting isn't allowed in a bot; use an f-string like f\"{x:.2f}\"")
+    return x % y
+
+
+def _guard_method(obj, name, *args):
+    """str.join / str.replace can build huge strings in one uninterruptible step."""
+    if name == "join" and isinstance(obj, str) and args:
+        items = list(args[0])
+        if sum(_size(i) for i in items) + len(obj) * len(items) > MAX_SIZE:
+            raise ValueError("that join makes something too big for a bot")
+        return obj.join(items)
+    if name == "replace" and isinstance(obj, str) and len(args) >= 2:
+        old, new = args[0], args[1]
+        n = obj.count(old) if old else len(obj) + 1
+        if len(obj) + n * max(_size(new) - _size(old), 0) > MAX_SIZE:
+            raise ValueError("that replace makes something too big for a bot")
+    return getattr(obj, name)(*args)
 
 
 def _guard_lshift(x, y):
@@ -220,9 +256,18 @@ def _rewrite_tree(tree):
     """x ** y -> _guard_pow(x, y), x * y -> _guard_mul(x, y), x << y -> _guard_lshift(x, y),
     including augmented assignments (x *= y)."""
     import ast
-    fn = {ast.Pow: "_guard_pow", ast.Mult: "_guard_mul", ast.LShift: "_guard_lshift"}
+    fn = {ast.Pow: "_guard_pow", ast.Mult: "_guard_mul", ast.LShift: "_guard_lshift",
+          ast.Add: "_guard_add", ast.Mod: "_guard_mod"}
 
     class R(ast.NodeTransformer):
+        def visit_Call(self, node):
+            self.generic_visit(node)
+            f = node.func
+            if isinstance(f, ast.Attribute) and f.attr in ("join", "replace") and not node.keywords:
+                return ast.copy_location(ast.Call(ast.Name("_guard_method", ast.Load()),
+                                                  [f.value, ast.Constant(f.attr)] + node.args, []), node)
+            return node
+
         def visit_BinOp(self, node):
             self.generic_visit(node)
             f = fn.get(type(node.op))
@@ -276,6 +321,19 @@ def code_problems(code):
                 problems.append(f"line {ln}: `.{node.attr}` isn't allowed in a bot")
         elif isinstance(node, ast.ExceptHandler) and node.type is None:
             problems.append(f"line {ln}: a bare `except:` isn't allowed; name the error, e.g. `except ZeroDivisionError:`")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("_"):
+            problems.append(f"line {ln}: function names can't start with _ (`{node.name}`)")
+        elif isinstance(node, ast.arg) and node.arg.startswith("_") and node.arg != "_":
+            problems.append(f"line {ln}: names starting with _ aren't allowed (`{node.arg}`)")
+        elif isinstance(node, ast.keyword) and (node.arg or "").startswith("_"):
+            problems.append(f"line {ln}: names starting with _ aren't allowed (`{node.arg}`)")
+        elif isinstance(node, ast.FormattedValue) and node.format_spec is not None:
+            spec = node.format_spec
+            parts = spec.values if isinstance(spec, ast.JoinedStr) else [spec]
+            text = "".join(str(p.value) for p in parts if isinstance(p, ast.Constant))
+            import re as _re
+            if any(not isinstance(p, ast.Constant) for p in parts) or any(len(d) > 2 for d in _re.findall(r"\d+", text)):
+                problems.append(f"line {ln}: that f-string format is too fancy for a bot (keep it like {{x:.2f}})")
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             problems.append(f"line {ln}: `{type(node).__name__.lower()}` isn't allowed in a bot (use me['memory'])")
         elif isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef, ast.Await, ast.With, ast.AsyncWith)):
@@ -298,7 +356,8 @@ def sandbox_exec(code, filename="<bot>"):
     tree = _rewrite_tree(ast.parse(code))
     mods = _fresh_modules()
     ns = {"__builtins__": _safe_builtins(mods), "__name__": "bot",
-          "_guard_pow": _guard_pow, "_guard_mul": _guard_mul, "_guard_lshift": _guard_lshift}
+          "_guard_pow": _guard_pow, "_guard_mul": _guard_mul, "_guard_lshift": _guard_lshift,
+          "_guard_add": _guard_add, "_guard_mod": _guard_mod, "_guard_method": _guard_method}
     with _time_limit(0.5):
         exec(compile(tree, filename, "exec"), ns)
     return ns
@@ -399,6 +458,27 @@ def _can_use_alarm():
         return False
 
 
+def _too_big(obj, limit=200_000):
+    """Roughly how much a bot keeps in memory: count items and characters, stopping early."""
+    total, stack, seen = 0, [obj], 0
+    while stack:
+        x = stack.pop()
+        seen += 1
+        if seen > 50_000:
+            return True
+        if isinstance(x, (str, bytes)):
+            total += len(x)
+        elif isinstance(x, dict):
+            total += len(x)
+            stack.extend(x.keys()); stack.extend(x.values())
+        elif isinstance(x, (list, tuple, set)):
+            total += len(x)
+            stack.extend(x)
+        if total > limit:
+            return True
+    return False
+
+
 def _safe_call(bot, me, neighbors, target, obstacles=()):
     """Call a student's step() with a time limit; check the answer."""
     with _time_limit(TIME_LIMIT):
@@ -409,6 +489,9 @@ def _safe_call(bot, me, neighbors, target, obstacles=()):
                           "dist": math.hypot(me["x"] - ox, me["y"] - oy) - r}
                          for (ox, oy, r) in obstacles])
         out = bot.func(*args)
+    if isinstance(getattr(bot, "memory", None), dict) and _too_big(bot.memory):
+        bot.memory.clear()
+        raise ValueError("me['memory'] got too big, so it was emptied (keep it to a few numbers or short lists)")
     if out is None:
         raise ValueError("step() returned None. Did you forget `return vx, vy, color`? "
                          "(Or is your return indented inside a loop or an if, so it's skipped?)")
