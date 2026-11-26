@@ -93,9 +93,11 @@ MISSIONS = {
 def _share_of(bot):
     """What a bot broadcasts: whatever it put in me["memory"]["share"] (numbers/strings only)."""
     v = bot.memory.get("share") if isinstance(bot.memory, dict) else None
+    def ok(x):
+        return isinstance(x, (int, float, bool)) or (isinstance(x, str) and len(x) <= 100)
     if isinstance(v, dict):
-        return {k: x for k, x in v.items() if isinstance(x, (int, float, str, bool))}
-    return v if isinstance(v, (int, float, str, bool)) else None
+        return {k: x for k, x in list(v.items())[:20] if isinstance(k, str) and ok(x)}
+    return v if ok(v) else None
 
 
 def scent_at(mission, x, y):
@@ -134,13 +136,119 @@ class Bot:
 
 ALLOWED_IMPORTS = {"math", "random"}
 BLOCKED_NAMES = {"open", "eval", "exec", "compile", "__import__", "input", "breakpoint", "globals",
-                 "locals", "vars", "getattr", "setattr", "delattr", "exit", "quit", "help", "memoryview"}
+                 "locals", "vars", "getattr", "setattr", "delattr", "exit", "quit", "help", "memoryview",
+                 "type", "object", "super", "iter", "next", "id", "dir", "hasattr", "classmethod",
+                 "staticmethod", "property", "BaseException", "SystemExit", "KeyboardInterrupt"}
+
+# ---- the sandbox --------------------------------------------------------------------------
+# Student code runs on the instructor's laptop. It gets: a short list of builtins, its OWN copies
+# of math and random, and only plain-data attributes (list/dict/str methods, math/random functions).
+# Anything that could reach Python's internals (frames, modules, dunders, private names), change
+# shared objects (attribute assignment), or run uninterruptible C code (huge ranges, huge powers,
+# huge repetitions) is refused before it runs.
+_MATH_SKIP = {"factorial", "comb", "perm"}          # C-level, can't be interrupted with huge inputs
+_RANDOM_FUNCS = ["random", "uniform", "randint", "randrange", "choice", "choices", "shuffle", "sample",
+                 "gauss", "normalvariate", "triangular", "expovariate", "betavariate", "seed"]
+SAFE_ATTRS = ({n for n in dir(math) if not n.startswith("_")} - _MATH_SKIP) | set(_RANDOM_FUNCS) | {
+    # list / dict / set / str methods students actually use
+    "append", "extend", "insert", "remove", "pop", "clear", "index", "count", "sort", "reverse",
+    "copy", "get", "keys", "values", "items", "update", "setdefault", "popitem", "add", "discard",
+    "union", "intersection", "difference", "lower", "upper", "strip", "split", "join",
+    "startswith", "endswith", "replace", "find", "real", "imag", "is_integer"}
+MAX_RANGE = 1_000_000
+MAX_REPEAT = 100_000
+
+
+def _guard_range(*a):
+    r = range(*a)
+    if len(r) > MAX_RANGE:
+        raise ValueError(f"range() with {len(r):,} numbers is too big for a bot (max {MAX_RANGE:,})")
+    return r
+
+
+def _guard_pow(x, y, *mod):
+    if isinstance(x, int) and isinstance(y, int) and not mod and (y > 2000 or (abs(x) > 2 and y > 600)):
+        raise ValueError("that power is too big for a bot")
+    return pow(x, y, *mod)
+
+
+def _guard_mul(x, y):
+    for seq, n in ((x, y), (y, x)):
+        if isinstance(seq, (str, list, tuple, bytes)) and isinstance(n, int) and len(seq) * n > MAX_REPEAT:
+            raise ValueError("that repetition makes something too big for a bot")
+    return x * y
+
+
+def _guard_lshift(x, y):
+    if isinstance(y, int) and y > 2000:
+        raise ValueError("that shift is too big for a bot")
+    return x << y
+
+
+class _Namespace:
+    """A read-only bag of functions (students can't assign attributes anyway)."""
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def _fresh_modules():
+    rng = random.Random()
+    return {"math": _Namespace(**{n: getattr(math, n) for n in dir(math)
+                                  if not n.startswith("_") and n not in _MATH_SKIP}),
+            "random": _Namespace(**{n: getattr(rng, n) for n in _RANDOM_FUNCS})}
+
+
+def _safe_builtins(mods):
+    import builtins as B
+    names = ["abs", "all", "any", "bool", "dict", "divmod", "enumerate", "filter", "float", "int",
+             "isinstance", "len", "list", "map", "max", "min", "print", "reversed", "round", "set",
+             "sorted", "str", "sum", "tuple", "zip", "Exception", "ValueError", "ZeroDivisionError",
+             "KeyError", "IndexError", "TypeError", "ArithmeticError", "True", "False", "None"]
+    sb = {n: getattr(B, n) for n in names}
+    sb["range"] = _guard_range
+    sb["pow"] = _guard_pow
+
+    def _import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name in mods:
+            return mods[name]
+        raise ImportError(f"import {name} isn't allowed in a bot (only math and random)")
+    sb["__import__"] = _import
+    return sb
+
+
+def _rewrite_tree(tree):
+    """x ** y -> _guard_pow(x, y), x * y -> _guard_mul(x, y), x << y -> _guard_lshift(x, y),
+    including augmented assignments (x *= y)."""
+    import ast
+    fn = {ast.Pow: "_guard_pow", ast.Mult: "_guard_mul", ast.LShift: "_guard_lshift"}
+
+    class R(ast.NodeTransformer):
+        def visit_BinOp(self, node):
+            self.generic_visit(node)
+            f = fn.get(type(node.op))
+            if f is None:
+                return node
+            return ast.copy_location(ast.Call(ast.Name(f, ast.Load()), [node.left, node.right], []), node)
+
+        def visit_AugAssign(self, node):
+            self.generic_visit(node)
+            f = fn.get(type(node.op))
+            if f is None:
+                return node
+            import copy as _c
+            load = _c.deepcopy(node.target)
+            for n in ast.walk(load):
+                if hasattr(n, "ctx"):
+                    n.ctx = ast.Load()
+            call = ast.Call(ast.Name(f, ast.Load()), [load, node.value], [])
+            return ast.copy_location(ast.Assign([node.target], call), node)
+    tree = R().visit(tree)
+    ast.fix_missing_locations(tree)
+    return tree
 
 
 def code_problems(code):
-    """Student code runs on the instructor's laptop, so refuse anything beyond plain Python
-    math: only `import math` / `import random`, no file or system access, no dunder tricks.
-    (A classroom guard, not a security sandbox.) Returns a list of problems; empty = OK."""
+    """Refuse anything beyond plain Python math before it runs. Returns a list of problems; [] = OK."""
     import ast
     try:
         tree = ast.parse(code)
@@ -148,41 +256,79 @@ def code_problems(code):
         return [f"syntax error on line {e.lineno}: {e.msg}"]
     problems = []
     for node in ast.walk(tree):
+        ln = getattr(node, "lineno", "?")
         if isinstance(node, ast.Import):
             for a in node.names:
-                if a.name.split(".")[0] not in ALLOWED_IMPORTS:
-                    problems.append(f"line {node.lineno}: `import {a.name}` isn't allowed (only math and random)")
+                if a.name not in ALLOWED_IMPORTS or (a.asname or "").startswith("_"):
+                    problems.append(f"line {ln}: `import {a.name}` isn't allowed (only math and random)")
         elif isinstance(node, ast.ImportFrom):
-            if (node.module or "").split(".")[0] not in ALLOWED_IMPORTS:
-                problems.append(f"line {node.lineno}: `from {node.module} import ...` isn't allowed (only math and random)")
-        elif isinstance(node, ast.Name) and node.id in BLOCKED_NAMES:
-            problems.append(f"line {node.lineno}: `{node.id}` isn't allowed in a bot")
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("_"):
-            problems.append(f"line {node.lineno}: names starting with _ aren't allowed (`.{node.attr}`)")
-        elif isinstance(node, ast.Name) and node.id.startswith("__"):
-            problems.append(f"line {node.lineno}: `{node.id}` isn't allowed in a bot")
+            if node.module not in ALLOWED_IMPORTS or node.level:
+                problems.append(f"line {ln}: `from {node.module} import ...` isn't allowed (only math and random)")
+            for a in node.names:
+                if a.name == "*" or a.name not in SAFE_ATTRS:
+                    problems.append(f"line {ln}: `from {node.module} import {a.name}` isn't allowed")
+        elif isinstance(node, ast.Name) and (node.id in BLOCKED_NAMES or (node.id.startswith("_") and node.id != "_")):
+            problems.append(f"line {ln}: `{node.id}` isn't allowed in a bot")
+        elif isinstance(node, ast.Attribute):
+            if not isinstance(node.ctx, ast.Load):
+                problems.append(f"line {ln}: bots can't change `.{node.attr}` (use a dictionary instead)")
+            elif node.attr not in SAFE_ATTRS:
+                problems.append(f"line {ln}: `.{node.attr}` isn't allowed in a bot")
+        elif isinstance(node, ast.ExceptHandler) and node.type is None:
+            problems.append(f"line {ln}: a bare `except:` isn't allowed; name the error, e.g. `except ZeroDivisionError:`")
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            problems.append(f"line {ln}: `{type(node).__name__.lower()}` isn't allowed in a bot (use me['memory'])")
+        elif isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef, ast.Await, ast.With, ast.AsyncWith)):
+            problems.append(f"line {ln}: `{type(node).__name__}` isn't allowed in a bot")
+    for node in tree.body:          # top level: only imports, functions, simple constants
+        if not isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.Assign, ast.AnnAssign, ast.Expr)):
+            problems.append(f"line {node.lineno}: only functions, imports and constants can be at the top of a bot file")
+        elif isinstance(node, ast.Expr) and not isinstance(node.value, ast.Constant):
+            problems.append(f"line {node.lineno}: only functions, imports and constants can be at the top of a bot file")
     return problems
 
 
+def sandbox_exec(code, filename="<bot>"):
+    """Check, rewrite and run student code in its own sandbox namespace (with a time limit).
+    Returns the namespace. Raises ValueError with the first problem if the code isn't allowed."""
+    import ast
+    problems = code_problems(code)
+    if problems:
+        raise ValueError(problems[0])
+    tree = _rewrite_tree(ast.parse(code))
+    mods = _fresh_modules()
+    ns = {"__builtins__": _safe_builtins(mods), "__name__": "bot",
+          "_guard_pow": _guard_pow, "_guard_mul": _guard_mul, "_guard_lshift": _guard_lshift}
+    with _time_limit(0.5):
+        exec(compile(tree, filename, "exec"), ns)
+    return ns
+
+
 def load_bot_file(path):
-    """Load one student's .py file. Returns a Bot or None (with a message)."""
+    """Load one student's .py file in the sandbox. Returns a Bot or None (with a message)."""
+    import types
     name = os.path.splitext(os.path.basename(path))[0]
-    ns = {}
     try:
         with open(path) as f:
             code = f.read()
-        problems = code_problems(code)
-        if problems:
-            print(f"  [skip] {name}: " + "; ".join(problems[:3]))
-            return None
-        exec(compile(code, path, "exec"), ns)
-    except Exception as e:
-        print(f"  [skip] {name}: file has an error -> {type(e).__name__}: {e}")
+        ns = sandbox_exec(code, path)
+    except _Timeout:
+        print(f"  [skip] {name}: the file takes too long to load (a loop outside step()?)")
         return None
-    if "step" not in ns or not callable(ns["step"]):
+    except Exception as e:
+        print(f"  [skip] {name}: {e if isinstance(e, ValueError) else friendly_error(e)}")
+        return None
+    if not isinstance(ns.get("step"), types.FunctionType):
         print(f"  [skip] {name}: no step() function found")
         return None
-    return Bot(ns.get("NAME", name), ns["step"], ns.get("COLOR"))
+    shown = ns.get("NAME", name)
+    if not isinstance(shown, str) or not shown.strip() or shown.strip().upper() == "VIRUS":
+        shown = name
+    color = ns.get("COLOR")
+    bot = Bot(shown.strip()[:30], ns["step"], color if isinstance(color, str) else None)
+    bot.source = code
+    bot.file_key = name
+    return bot
 
 
 def load_bots(folder):
@@ -194,6 +340,11 @@ def load_bots(folder):
         b = load_bot_file(path)
         if b is not None:
             bots.append(b)
+    seen = {}                    # NAME can't be used to take over someone else's bot
+    for b in bots:
+        if b.name in seen:
+            b.name = f"{b.name} ({getattr(b, 'file_key', '?')})"[:40]
+        seen[b.name] = b
     print(f"Loaded {len(bots)} bots from {folder}")
     return bots
 
@@ -214,12 +365,31 @@ def load_bots_from_table(df, name_col="Name", code_col="Code"):
 
 
 # ----------------------------------------------------------------- safety
-class _Timeout(Exception):
+class _Timeout(BaseException):       # BaseException: a student's `except Exception:` can't swallow it
     pass
 
 
 def _alarm(signum, frame):
     raise _Timeout()
+
+
+class _time_limit:
+    """Raise _Timeout after `seconds`, and keep raising it every `seconds` until the block ends,
+    so code that catches it (or loops again in a `finally:`) still gets stopped."""
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    def __enter__(self):
+        self.on = _can_use_alarm()
+        if self.on:
+            self.old = signal.signal(signal.SIGALRM, _alarm)
+            signal.setitimer(signal.ITIMER_REAL, self.seconds, self.seconds)
+
+    def __exit__(self, *exc):
+        if self.on:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self.old)
+        return False
 
 
 def _can_use_alarm():
@@ -231,11 +401,7 @@ def _can_use_alarm():
 
 def _safe_call(bot, me, neighbors, target, obstacles=()):
     """Call a student's step() with a time limit; check the answer."""
-    use_alarm = _can_use_alarm()
-    if use_alarm:
-        old = signal.signal(signal.SIGALRM, _alarm)
-        signal.setitimer(signal.ITIMER_REAL, TIME_LIMIT)
-    try:
+    with _time_limit(TIME_LIMIT):
         args = [dict(me), [dict(n) for n in neighbors],
                 None if target is None else dict(target)]
         if bot.wants_obstacles:
@@ -243,12 +409,9 @@ def _safe_call(bot, me, neighbors, target, obstacles=()):
                           "dist": math.hypot(me["x"] - ox, me["y"] - oy) - r}
                          for (ox, oy, r) in obstacles])
         out = bot.func(*args)
-    finally:
-        if use_alarm:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old)
     if out is None:
-        raise ValueError("step() returned None. Did you forget `return vx, vy`?")
+        raise ValueError("step() returned None. Did you forget `return vx, vy, color`? "
+                         "(Or is your return indented inside a loop or an if, so it's skipped?)")
     sig = None
     grab = None
     try:
@@ -266,9 +429,63 @@ def _safe_call(bot, me, neighbors, target, obstacles=()):
     bot.last_grab = grab
     if math.isnan(vx) or math.isnan(vy):
         raise ValueError("step() returned NaN (did you divide by zero?)")
+    if math.isinf(vx) or math.isinf(vy):
+        raise ValueError("step() returned an infinite speed (did you divide by something tiny?)")
     if sig is not None and sig not in SIGNALS:
-        raise ValueError(f"signal must be one of {list(SIGNALS)}, got {sig!r}")
+        raise ValueError(f"color (the 3rd value) must be a number 0-4 "
+                         f"(0 off, 1 red, 2 blue, 3 green, 4 yellow), got {sig!r}")
     return vx, vy, sig
+
+
+def friendly_error(e):
+    """Turn a student's exception into a short message a beginner can act on (with the line number)."""
+    import traceback
+    line = ""
+    for fr in reversed(traceback.extract_tb(e.__traceback__)):
+        if not fr.filename.endswith(("swarm_harness.py", "swarm_live.py")):
+            line = f" (line {fr.lineno})" if fr.filename.startswith("<") or fr.filename.endswith(".py") else ""
+            break
+    if isinstance(e, KeyError):
+        return (f"KeyError {e}{line}: there's no {e} in that dictionary. "
+                "me and each neighbor have: name, x, y, vx, vy (neighbors also: dist, signal). Check the spelling.")
+    if isinstance(e, UnboundLocalError):
+        return (f"{e}{line}. A variable was used before it got a value: "
+                "does every if / elif / else branch set it?")
+    if isinstance(e, ZeroDivisionError):
+        return f"ZeroDivisionError{line}: you divided by zero (by len() of an empty list?)"
+    return f"{type(e).__name__}{line}: {e}"
+
+
+def package_source(func, entry="step"):
+    """The code to submit for `func`: `import math, random`, any helper functions and simple
+    constants it uses from the notebook, then the function itself (renamed to `entry` if needed)."""
+    import inspect, types
+    def names_in(code):
+        out = set(code.co_names)
+        for c in code.co_consts:
+            if isinstance(c, types.CodeType):
+                out |= names_in(c)
+        return out
+    helpers, consts, seen = [], [], {func.__name__}
+    def visit(f):
+        g = f.__globals__
+        for n in sorted(names_in(f.__code__)):
+            if n in seen or n not in g or n.startswith("_"):
+                continue
+            v = g[n]
+            if isinstance(v, types.FunctionType) and v.__module__ == func.__module__:
+                seen.add(n)
+                visit(v)
+                helpers.append(inspect.getsource(v))
+            elif isinstance(v, (int, float, str, bool, tuple, list, dict)) and n not in ("MY_NAME", "SUBMIT_FOLDER"):
+                seen.add(n)
+                consts.append(f"{n} = {v!r}")
+    visit(func)
+    src = inspect.getsource(func)
+    parts = ["import math, random"] + consts + helpers + [src]
+    if func.__name__ != entry:
+        parts.append(f"{entry} = {func.__name__}")
+    return "\n\n".join(p.strip("\n") for p in parts) + "\n"
 
 
 # What a bot can read in the open-world course: me["course"]  (the summit is NOT on the map: follow the smell)
@@ -312,7 +529,7 @@ def check_bot(func, verbose=True, with_target_only=False):
             speed = math.hypot(vx, vy)
             note = "" if speed <= MAX_SPEED else f"  (will be slowed to {MAX_SPEED})"
             if verbose:
-                sig_txt = "" if sig is None else f"  signal={sig} ({SIGNALS[sig]})"
+                sig_txt = "" if sig is None else f"  color={sig} ({SIGNALS[sig]})"
                 print(f"  PASS  {label:28s} -> ({vx:.2f}, {vy:.2f}){sig_txt}{note}")
         except _Timeout:
             ok = False
@@ -388,7 +605,7 @@ def run(bots, mission="free", steps=300, seed=0, start="left", verbose=True):
                 desired.append((b.vx, b.vy))
             except Exception as e:
                 b.errors += 1
-                b.last_error = f"{type(e).__name__}: {e}"
+                b.last_error = friendly_error(e)
                 desired.append((b.vx, b.vy))
             if b.alive and b.errors >= MAX_ERRORS:
                 b.alive = False
