@@ -1,0 +1,20 @@
+name: Check bot
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  check-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy pandas
+      - name: Run check_bot on your bot
+        run: |
+          FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+          echo "Changed files:"; echo "$FILES"
+          python tools/check_pr.py "${{ github.event.pull_request.user.login }}" $FILES
