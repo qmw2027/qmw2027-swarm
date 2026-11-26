@@ -17,6 +17,10 @@ Every student writes one function:
     me["scent"]     smell strength at your position (food / hills missions; else 0)
     me["waypoints"] list of {"x", "y"} to visit in order (path mission; else [])
   and each neighbor has n["scent"] too.
+  GRABBING: return a 4th value, True to grab the nearest crate or bot within reach,
+  False to let go (live mode). me["holding"] is the name of what you hold (or None);
+  me["cargo"] lists crates: {"name","x","y","weight","holders","dist","delivered"}.
+  A crate only moves when at least `weight` bots hold it.
   SHARING: put a small value or dict in me["memory"]["share"] and your neighbors see
   it next step as n["share"] (numbers/strings only). Relay it and news spreads.
   returns   : a pair of numbers (vx, vy) = the velocity you WANT
@@ -76,6 +80,13 @@ MISSIONS = {
     "hills": dict(target=None, obstacles=[], flow=(0.0, 0.0),
                   scent=[(80, 60, 1.0, 13), (26, 74, 0.55, 12), (45, 22, 0.65, 10)],
                   desc="Find the BEST food. Some smaller piles are traps (local maxima)."),
+    # the open-world agility course (live mode, key `o`): see swarm_live.COURSE
+    "course": dict(target=None,
+                   obstacles=[(56.06, 58.5, 1.8), (53.5, 61.06, 1.8), (50.0, 62.0, 1.8), (46.5, 61.06, 1.8), (43.94, 58.5, 1.8), (43.0, 55.0, 1.8), (43.94, 51.5, 1.8), (46.5, 48.94, 1.8), (50.0, 48.0, 1.8), (53.5, 48.94, 1.8), (56.06, 51.5, 1.8)] + [(42.5, 22.5, 2.5), (57.5, 22.5, 2.5), (72.5, 22.5, 2.5)],
+                   flow=(0.0, 0.0),
+                   waypoints=[(35, 15), (50, 30), (65, 15), (80, 30)],
+                   scent=[(82, 80, 1.0, 11), (30, 55, 0.6, 9)],
+                   desc="Open world: earn badges at the stations (me['course'], me['badges'])."),
 }
 
 
@@ -239,14 +250,20 @@ def _safe_call(bot, me, neighbors, target, obstacles=()):
     if out is None:
         raise ValueError("step() returned None. Did you forget `return vx, vy`?")
     sig = None
+    grab = None
     try:
-        if len(out) == 3:
+        if len(out) == 4:
+            vx, vy, sig, grab = out
+        elif len(out) == 3:
             vx, vy, sig = out
         else:
             vx, vy = out
         vx, vy = float(vx), float(vy)
     except Exception:
-        raise ValueError(f"step() must return (vx, vy) or (vx, vy, signal), got {out!r}")
+        raise ValueError(f"step() must return (vx, vy), (vx, vy, color) or (vx, vy, color, grab), got {out!r}")
+    if grab is not None and not isinstance(grab, bool):
+        raise ValueError(f"grab (the 4th value) must be True or False, got {grab!r}")
+    bot.last_grab = grab
     if math.isnan(vx) or math.isnan(vy):
         raise ValueError("step() returned NaN (did you divide by zero?)")
     if sig is not None and sig not in SIGNALS:
@@ -254,7 +271,16 @@ def _safe_call(bot, me, neighbors, target, obstacles=()):
     return vx, vy, sig
 
 
-_EXTRA = {"memory": {}, "scent": 0.3,
+# What a bot can read in the open-world course: me["course"]  (the summit is NOT on the map: follow the smell)
+COURSE_MAP = {"star": {"x": 30.0, "y": 85.0},
+              "cones": [{"x": 35.0, "y": 15.0}, {"x": 50.0, "y": 30.0}, {"x": 65.0, "y": 15.0}, {"x": 80.0, "y": 30.0}],
+              "keyhole": {"x": 50.0, "y": 55.0, "door": {"x": 60.0, "y": 55.0}},
+              "drop_zone": {"x": 90.0, "y": 50.0}}
+COURSE_BADGES = ["rainbow", "star", "slalom", "keyhole", "summit", "teamwork", "hunter"]
+
+_EXTRA = {"memory": {}, "scent": 0.3, "holding": None, "badges": [], "course": COURSE_MAP,
+          "cargo": [{"name": "crate_1", "x": 55.0, "y": 50.0, "weight": 2, "holders": 1,
+                     "dist": 4.0, "delivered": False}],
           "waypoints": [{"x": 30.0, "y": 80.0}, {"x": 70.0, "y": 80.0}, {"x": 85.0, "y": 40.0}]}
 
 
@@ -341,6 +367,7 @@ def run(bots, mission="free", steps=300, seed=0, start="left", verbose=True):
                 continue
             me = {"name": b.name, "x": b.x, "y": b.y, "vx": b.vx, "vy": b.vy, "status": "ok",
                   "signal": b.signal, "memory": b.memory, "scent": smell[b.name],
+                  "holding": None, "cargo": [],
                   "waypoints": [dict(w) for w in waypoints]}
             nbrs = []
             for (n, x, y, vx, vy, sg) in snapshot:
