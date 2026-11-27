@@ -39,6 +39,7 @@ The harness runs every student's bot together, enforces the rules
 
 import glob
 import math
+import time
 import os
 import random
 import signal
@@ -458,6 +459,23 @@ def _can_use_alarm():
         return False
 
 
+def memory_size(obj, limit=200_000):
+    """How much a bot keeps in me['memory']: items + characters (stops counting past `limit`)."""
+    total, stack, seen = 0, [obj], 0
+    while stack and total <= limit and seen <= 50_000:
+        x = stack.pop()
+        seen += 1
+        if isinstance(x, (str, bytes)):
+            total += len(x)
+        elif isinstance(x, dict):
+            total += len(x)
+            stack.extend(x.keys()); stack.extend(x.values())
+        elif isinstance(x, (list, tuple, set)):
+            total += len(x)
+            stack.extend(x)
+    return total
+
+
 def _too_big(obj, limit=200_000):
     """Roughly how much a bot keeps in memory: count items and characters, stopping early."""
     total, stack, seen = 0, [obj], 0
@@ -488,7 +506,12 @@ def _safe_call(bot, me, neighbors, target, obstacles=()):
             args.append([{"x": ox, "y": oy, "r": r,
                           "dist": math.hypot(me["x"] - ox, me["y"] - oy) - r}
                          for (ox, oy, r) in obstacles])
+        t0 = time.perf_counter()
         out = bot.func(*args)
+        dt = time.perf_counter() - t0
+    bot.cpu = dt if getattr(bot, "cpu", None) is None else 0.9 * bot.cpu + 0.1 * dt   # LeetCode-style runtime
+    if isinstance(getattr(bot, "memory", None), dict):
+        bot.mem = memory_size(bot.memory)
     if isinstance(getattr(bot, "memory", None), dict) and _too_big(bot.memory):
         bot.memory.clear()
         raise ValueError("me['memory'] got too big, so it was emptied (keep it to a few numbers or short lists)")
@@ -837,3 +860,64 @@ def animate(bots, log, path=None, every=2, fps=20, trail=8):
         anim.save(path, fps=fps, dpi=100)
         plt.close(fig)
     return anim
+
+
+# ------------------------------------------------------------------ results, LeetCode-style
+def show_results(folder, my_name):
+    """Print MY rank, speed, steadiness, runtime and memory for every task so far
+    (from the files the instructor's laptop writes into the class folder)."""
+    import pandas as pd
+    folder = os.path.expanduser(folder)
+    frames = []
+    for f in ("_results.csv", "_detector_results.csv"):
+        p = os.path.join(folder, f)
+        if os.path.exists(p):
+            try:
+                frames.append(pd.read_csv(p))
+            except Exception:
+                pass
+    if not frames:
+        print("No results yet: they appear once your bot has been on the projector for a bit.")
+        return
+    df = pd.concat(frames, ignore_index=True)
+    me = df[df.name.astype(str).str.strip().str.lower() == my_name.strip().lower()]
+    if me.empty:
+        print(f"No results for '{my_name}' yet. Is MY_NAME exactly what you submitted with?")
+        return
+    print(f"Results for {my_name}\n")
+    for task, g in df.groupby("task", sort=False):
+        mine = me[me.task == task]
+        if mine.empty:
+            continue
+        r = mine.iloc[0]
+        ranked = g[g["rank"].notna()]
+        n = len(ranked)
+        print(f"■ {task}")
+        if "error" in r and isinstance(r.get("error"), str):
+            print(f"    needs fixing: {r['error']}")
+        elif pd.isna(r["rank"]):
+            print(f"    not passing yet ({n} classmates have)")
+        else:
+            bits = [f"rank {int(r['rank'])} / {n}"]
+            if pd.notna(r.get("seconds")) and task != "virus detector":
+                bits.append(f"solved in {r['seconds']:.1f} s")
+            if pd.notna(r.get("steady_pct")):
+                bits.append(f"steady {int(r['steady_pct'])}%")
+            if pd.notna(r.get("badges")):
+                bits.append(f"{int(r['badges'])}/7 badges")
+            if pd.notna(r.get("score")):
+                bits.append(f"score {r['score']:.2f} (recall {int(r['recall_pct'])}%, precision {int(r['precision_pct'])}%)")
+            print("    " + "   ".join(bits))
+            extra = []
+            if pd.notna(r.get("runtime_us")):
+                b = r.get("runtime_beats_pct")
+                extra.append(f"runtime {r['runtime_us']:.1f} µs" + (f" (beats {int(b)}%)" if pd.notna(b) else ""))
+            if pd.notna(r.get("memory")) and task.startswith("challenge"):
+                b = r.get("memory_beats_pct")
+                extra.append(f"memory {int(r['memory'])} items" + (f" (beats {int(b)}%)" if pd.notna(b) else ""))
+            if extra:
+                print("    " + "   ".join(extra))
+        top = ranked.sort_values("rank").head(3).name.tolist()
+        if top:
+            print("    top 3: " + ", ".join(map(str, top)))
+    print("\n(beats X% = faster / smaller than X% of classmates who passed. Runtime is per call of your function.)")
